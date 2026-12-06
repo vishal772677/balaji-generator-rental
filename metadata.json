@@ -1,0 +1,6 @@
+{
+  "name": "VoltGrid Power",
+  "description": "Industrial and commercial generator booking platform with live Google Sheets booking sync and automated catalog updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
