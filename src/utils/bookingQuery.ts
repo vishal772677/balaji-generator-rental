@@ -174,13 +174,14 @@ export function formatQueriesCsv(queries: BookingQueryRecord[]): string {
   ].join('\n');
 }
 
-export const SIMPLE_APPS_SCRIPT_CODE = `// Balaji Generator Rental — Simple Booking Query Google Sheet Script
+export const SIMPLE_APPS_SCRIPT_CODE = `// Balaji Generator Rental — Booking Queries & Live Catalog Google Sheet Script
 // 1. Open your Google Sheet -> Extensions -> Apps Script
 // 2. Replace everything in Code.gs with this script and click Save
 // 3. Click Deploy -> New deployment -> Web app
 // 4. Execute as: "Me" | Who has access: "Anyone" -> Deploy -> Copy the /exec URL
 
 const HEADERS = ${JSON.stringify(QUERY_HEADERS)};
+const CATALOG_HEADERS = ['ID','Name','kVA','SizeGroup','FuelType','Phase','DailyRate','NoiseLevelDb','FuelTankLiters','BestFor','ImageUrl','Summary','PhotoData'];
 
 function jsonOut(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj))
@@ -202,10 +203,68 @@ function getQueriesSheet() {
   return { ss, sheet };
 }
 
+function readCatalogRows(ss) {
+  const sheet = ss.getSheetByName('Catalog');
+  if (!sheet || sheet.getLastRow() < 1) return null;
+  const lastRow = sheet.getLastRow();
+  if (lastRow === 1) return [];
+  const rows = sheet.getRange(2, 1, lastRow - 1, CATALOG_HEADERS.length).getValues();
+  return rows
+    .filter(function(r) { return r[0] && r[1]; })
+    .map(function(r) {
+      return {
+        id: String(r[0]),
+        name: String(r[1]),
+        kva: Number(r[2]),
+        sizeGroup: String(r[3] || 'Medium'),
+        fuelType: String(r[4] || 'Diesel'),
+        phase: String(r[5] || 'Three-Phase 400V'),
+        dailyRate: Number(r[6]),
+        noiseLevelDb: Number(r[7]),
+        fuelTankLiters: Number(r[8]),
+        bestFor: String(r[9] || ''),
+        imageUrl: String(r[10] || ''),
+        summary: String(r[11] || ''),
+        photoData: String(r[12] || ''),
+      };
+    });
+}
+
+function writeCatalogRows(ss, catalog) {
+  let sheet = ss.getSheetByName('Catalog');
+  if (!sheet) {
+    sheet = ss.insertSheet('Catalog');
+  }
+  sheet.clearContents();
+  sheet.getRange(1, 1, 1, CATALOG_HEADERS.length).setValues([CATALOG_HEADERS]);
+  sheet.setFrozenRows(1);
+  if (Array.isArray(catalog) && catalog.length > 0) {
+    const rows = catalog.map(function(u) {
+      return [
+        String(u.id || ''),
+        String(u.name || ''),
+        Number(u.kva || 0),
+        String(u.sizeGroup || 'Medium'),
+        String(u.fuelType || 'Diesel'),
+        String(u.phase || 'Three-Phase 400V'),
+        Number(u.dailyRate || 0),
+        Number(u.noiseLevelDb || 65),
+        Number(u.fuelTankLiters || 100),
+        String(u.bestFor || ''),
+        String(u.imageUrl || ''),
+        String(u.summary || ''),
+        String(u.photoData || ''),
+      ];
+    });
+    sheet.getRange(2, 1, rows.length, CATALOG_HEADERS.length).setValues(rows);
+  }
+}
+
 function doGet() {
   try {
     const { ss } = getQueriesSheet();
-    return jsonOut({ ok: true, sheetName: ss.getName() });
+    const catalog = readCatalogRows(ss);
+    return jsonOut({ ok: true, sheetName: ss.getName(), catalog: catalog });
   } catch (err) {
     return jsonOut({ ok: false, error: String(err.message || err) });
   }
@@ -217,6 +276,10 @@ function doPost(e) {
     lock.waitLock(10000);
     const { ss, sheet } = getQueriesSheet();
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (body.action === 'saveCatalog' && Array.isArray(body.catalog)) {
+      writeCatalogRows(ss, body.catalog);
+      return jsonOut({ ok: true, sheetName: ss.getName(), savedCatalog: true });
+    }
     if (Array.isArray(body.row) && body.row.length > 0) {
       sheet.appendRow(body.row);
     }

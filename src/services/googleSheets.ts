@@ -176,7 +176,12 @@ export async function deleteCatalogUnitPhoto(
 export async function connectOwnerSheet(
   token: string,
   webhookUrl: string
-): Promise<{ sheetConnected: boolean; sheetName: string; sheetUrlPreview: string | null }> {
+): Promise<{
+  sheetConnected: boolean;
+  sheetName: string;
+  sheetUrlPreview: string | null;
+  catalog?: GeneratorOption[];
+}> {
   return apiRequest('/api/owner/sheet', {
     method: 'POST',
     token,

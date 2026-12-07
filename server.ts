@@ -47,20 +47,70 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
+const DATA_DIR = path.resolve(__dirname, 'data');
+const CATALOG_FILE = path.resolve(DATA_DIR, 'catalog.json');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const ENV_WEBHOOK_URL = validateAppsScriptUrl(process.env.SHEETS_WEBAPP_URL ?? '');
 const ENV_OWNER_PASSCODE = (process.env.OWNER_PASSCODE ?? '').trim();
 
 const VALID_LEAD_STATUSES: QueryLeadStatus[] = ['New', 'Contacted', 'Confirmed', 'Closed'];
 const SAFE_UPLOAD_FILENAME = /^[0-9a-f-]{36}\.(jpg|png|webp)$/;
+const MAX_SHEET_PHOTO_BYTES = 35 * 1024; // ~47k base64 chars, safely under Google Sheets 50k cell limit
+
+function loadCatalogFromDisk(): GeneratorOption[] {
+  try {
+    if (!fs.existsSync(CATALOG_FILE)) {
+      return GENERATOR_OPTIONS.map((item) => ({ ...item }));
+    }
+    const raw = fs.readFileSync(CATALOG_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return GENERATOR_OPTIONS.map((item) => ({ ...item }));
+    }
+    return parsed
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) =>
+        normalizeCatalogUnit(String(item.id ?? ''), {
+          name: String(item.name ?? ''),
+          kva: Number(item.kva ?? 100),
+          fuelType: String(item.fuelType ?? 'Diesel'),
+          phase:
+            item.phase === 'Single-Phase 240V' || item.phase === 'Three-Phase 400V'
+              ? item.phase
+              : 'Three-Phase 400V',
+          dailyRate: Number(item.dailyRate ?? 5000),
+          noiseLevelDb: Number(item.noiseLevelDb ?? 65),
+          fuelTankLiters: Number(item.fuelTankLiters ?? 150),
+          bestFor: String(item.bestFor ?? ''),
+          summary: String(item.summary ?? ''),
+          imageUrl: typeof item.imageUrl === 'string' ? item.imageUrl : '',
+        })
+      )
+      .filter((u) => u.id && u.name);
+  } catch {
+    return GENERATOR_OPTIONS.map((item) => ({ ...item }));
+  }
+}
+
+function saveCatalogToDisk(catalog: GeneratorOption[]): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmpPath = `${CATALOG_FILE}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(catalog, null, 2), 'utf8');
+    fs.renameSync(tmpPath, CATALOG_FILE);
+  } catch (err) {
+    console.error('Failed to persist catalog to disk:', err);
+  }
+}
 
 // Server-side state (no plaintext secrets written to disk)
 let claimedOwnerHash: { salt: string; hashHex: string } | null = null;
 let runtimeWebhookUrl: string | null = null;
 let runtimeSheetName: string | null = ENV_WEBHOOK_URL ? 'Connected Google Sheet' : null;
 const storedQueries: BookingQueryRecord[] = [];
-let storedCatalog: GeneratorOption[] = GENERATOR_OPTIONS.map((item) => ({ ...item }));
+let storedCatalog: GeneratorOption[] = loadCatalogFromDisk();
 
 interface StoredOwnerSession {
   id: string;
@@ -453,7 +503,7 @@ async function startServer() {
 
   // Authenticate BEFORE parsing 8mb image payload so unauthenticated traffic cannot buffer large bodies
   app.post('/api/owner/uploads', requireOwnerAuth, express.json({ limit: '8mb' }), (req, res) => {
-    if (!enforceServerRateLimit(req, res, 'sheetsWrite')) return;
+    if (!enforceServerRateLimit(req, res, 'catalogWrite')) return;
 
     const dataUrl = String(req.body?.dataUrl ?? '');
     const match = dataUrl.match(/^data:image\/(?:jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
@@ -512,6 +562,7 @@ async function startServer() {
   // PUBLIC CLIENT ROUTES — Live Catalog & Booking Query Submission (no login)
   // =========================================================================
   app.get('/api/catalog', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({ catalog: storedCatalog });
   });
 
@@ -854,8 +905,107 @@ async function startServer() {
     res.json({ revokedCount });
   });
 
-  app.post('/api/owner/catalog', requireOwnerAuth, (req, res) => {
-    if (!enforceServerRateLimit(req, res, 'sheetsWrite')) return;
+  function encodeUploadedPhotoForSheet(imageUrl: string): string {
+    if (!imageUrl || !imageUrl.startsWith('/uploads/')) return '';
+    const filename = imageUrl.slice('/uploads/'.length);
+    if (!SAFE_UPLOAD_FILENAME.test(filename)) return '';
+    const resolved = path.resolve(UPLOADS_DIR, filename);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) return '';
+    try {
+      const buf = fs.readFileSync(resolved);
+      if (buf.length === 0 || buf.length > MAX_SHEET_PHOTO_BYTES) return '';
+      const detected = detectImageFormatFromBytes(buf);
+      if (!detected) return '';
+      return `data:${detected.mime};base64,${buf.toString('base64')}`;
+    } catch {
+      return '';
+    }
+  }
+
+  function restoreUploadedPhotoFromSheet(imageUrl: string, photoData: string): string {
+    if (!imageUrl || !imageUrl.startsWith('/uploads/')) return imageUrl;
+    const filename = imageUrl.slice('/uploads/'.length);
+    if (!SAFE_UPLOAD_FILENAME.test(filename)) return '';
+    const resolved = path.resolve(UPLOADS_DIR, filename);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return '';
+    if (fs.existsSync(resolved)) return imageUrl;
+    if (!photoData) return '';
+
+    const match = photoData.match(/^data:image\/(?:jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) return '';
+    const buf = Buffer.from(match[1], 'base64');
+    if (buf.length === 0 || buf.length > MAX_UPLOAD_BYTES) return '';
+    const detected = detectImageFormatFromBytes(buf);
+    if (!detected) return '';
+    try {
+      fs.writeFileSync(resolved, buf);
+      return imageUrl;
+    } catch {
+      return '';
+    }
+  }
+
+  function applySheetCatalogSnapshot(rawRows: unknown): boolean {
+    if (!Array.isArray(rawRows)) return false;
+    const restored: GeneratorOption[] = [];
+    for (const item of rawRows) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const id = String(r.id ?? '').trim();
+      const name = String(r.name ?? '').trim();
+      if (!id || !name) continue;
+      const rawImageUrl = typeof r.imageUrl === 'string' ? r.imageUrl.trim() : '';
+      const rawPhotoData = typeof r.photoData === 'string' ? r.photoData.trim() : '';
+      const imageUrl = restoreUploadedPhotoFromSheet(rawImageUrl, rawPhotoData);
+      restored.push(
+        normalizeCatalogUnit(id, {
+          name,
+          kva: Number(r.kva ?? 100),
+          fuelType: String(r.fuelType ?? 'Diesel'),
+          phase:
+            r.phase === 'Single-Phase 240V' || r.phase === 'Three-Phase 400V'
+              ? r.phase
+              : 'Three-Phase 400V',
+          dailyRate: Number(r.dailyRate ?? 5000),
+          noiseLevelDb: Number(r.noiseLevelDb ?? 65),
+          fuelTankLiters: Number(r.fuelTankLiters ?? 150),
+          bestFor: String(r.bestFor ?? ''),
+          summary: String(r.summary ?? ''),
+          imageUrl,
+        })
+      );
+    }
+    storedCatalog = restored;
+    saveCatalogToDisk(storedCatalog);
+    return true;
+  }
+
+  async function syncCatalogToSheet(catalog: GeneratorOption[]): Promise<boolean> {
+    const targetUrl = getActiveWebhookUrl();
+    if (!targetUrl) return false;
+    try {
+      const payload = catalog.map((u) => ({
+        ...u,
+        photoData: encodeUploadedPhotoForSheet(u.imageUrl),
+      }));
+      const result = await fetchAppsScriptSafe(
+        targetUrl,
+        'POST',
+        JSON.stringify({ action: 'saveCatalog', catalog: payload })
+      );
+      return result.status < 400 && Boolean(result.data.savedCatalog);
+    } catch {
+      return false;
+    }
+  }
+
+  async function persistCatalogChanges(catalog: GeneratorOption[]): Promise<boolean> {
+    saveCatalogToDisk(catalog);
+    return syncCatalogToSheet(catalog);
+  }
+
+  app.post('/api/owner/catalog', requireOwnerAuth, async (req, res) => {
+    if (!enforceServerRateLimit(req, res, 'catalogWrite')) return;
 
     const input = parseCatalogBody(req.body ?? {});
     const errors = validateCatalogInput(input);
@@ -870,12 +1020,13 @@ async function startServer() {
     );
     const created = normalizeCatalogUnit(id, input);
     storedCatalog = [created, ...storedCatalog];
+    await persistCatalogChanges(storedCatalog);
     recordSecurityEvent(req, 'Catalog Added', 'success', `Added ${created.name} (${created.id}) to catalog.`);
     res.status(201).json({ unit: created, catalog: storedCatalog });
   });
 
-  app.put('/api/owner/catalog/:id', requireOwnerAuth, (req, res) => {
-    if (!enforceServerRateLimit(req, res, 'sheetsWrite')) return;
+  app.put('/api/owner/catalog/:id', requireOwnerAuth, async (req, res) => {
+    if (!enforceServerRateLimit(req, res, 'catalogWrite')) return;
 
     const id = String(req.params.id ?? '');
     const index = storedCatalog.findIndex((u) => u.id === id);
@@ -900,12 +1051,13 @@ async function startServer() {
       deleteUploadedPhotoIfPresent(previousImage);
     }
 
+    await persistCatalogChanges(storedCatalog);
     recordSecurityEvent(req, 'Catalog Updated', 'success', `Updated ${updated.name} (${updated.id}).`);
     res.json({ unit: updated, catalog: storedCatalog });
   });
 
-  app.delete('/api/owner/catalog/:id', requireOwnerAuth, (req, res) => {
-    if (!enforceServerRateLimit(req, res, 'sheetsWrite')) return;
+  app.delete('/api/owner/catalog/:id', requireOwnerAuth, async (req, res) => {
+    if (!enforceServerRateLimit(req, res, 'catalogWrite')) return;
 
     const id = String(req.params.id ?? '');
     const existing = storedCatalog.find((u) => u.id === id);
@@ -916,12 +1068,13 @@ async function startServer() {
 
     storedCatalog = storedCatalog.filter((u) => u.id !== id);
     deleteUploadedPhotoIfPresent(existing.imageUrl);
+    await persistCatalogChanges(storedCatalog);
     recordSecurityEvent(req, 'Catalog Deleted', 'warning', `Deleted ${existing.name} (${existing.id}) from catalog.`);
     res.json({ catalog: storedCatalog });
   });
 
-  app.delete('/api/owner/catalog/:id/photo', requireOwnerAuth, (req, res) => {
-    if (!enforceServerRateLimit(req, res, 'sheetsWrite')) return;
+  app.delete('/api/owner/catalog/:id/photo', requireOwnerAuth, async (req, res) => {
+    if (!enforceServerRateLimit(req, res, 'catalogWrite')) return;
 
     const id = String(req.params.id ?? '');
     const index = storedCatalog.findIndex((u) => u.id === id);
@@ -933,6 +1086,7 @@ async function startServer() {
     const previousImage = storedCatalog[index].imageUrl;
     storedCatalog[index] = { ...storedCatalog[index], imageUrl: '' };
     deleteUploadedPhotoIfPresent(previousImage);
+    await persistCatalogChanges(storedCatalog);
     recordSecurityEvent(req, 'Photo Removed', 'success', `Removed photo from ${storedCatalog[index].name}.`);
     res.json({ unit: storedCatalog[index], catalog: storedCatalog });
   });
@@ -968,11 +1122,19 @@ async function startServer() {
           ? result.data.sheetName
           : 'Connected Google Sheet';
 
+      // Restore catalog from Sheet if a Catalog tab already exists; otherwise push current catalog
+      if (Array.isArray(result.data.catalog)) {
+        applySheetCatalogSnapshot(result.data.catalog);
+      } else {
+        await syncCatalogToSheet(storedCatalog);
+      }
+
       recordSecurityEvent(req, 'Sheet Connected', 'success', `Connected Google Sheet "${runtimeSheetName}".`);
       res.json({
         sheetConnected: true,
         sheetName: runtimeSheetName,
         sheetUrlPreview: maskWebhookUrl(runtimeWebhookUrl),
+        catalog: storedCatalog,
       });
     } catch (err) {
       res.status(502).json({
@@ -1061,6 +1223,22 @@ async function startServer() {
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
+  }
+
+  // On cold boot (e.g., Render waking from sleep), restore saved Catalog from Google Sheet if configured
+  if (ENV_WEBHOOK_URL) {
+    fetchAppsScriptSafe(ENV_WEBHOOK_URL, 'GET')
+      .then((result) => {
+        if (typeof result.data.sheetName === 'string' && result.data.sheetName) {
+          runtimeSheetName = result.data.sheetName;
+        }
+        if (Array.isArray(result.data.catalog)) {
+          applySheetCatalogSnapshot(result.data.catalog);
+        }
+      })
+      .catch(() => {
+        // Keep local disk or default catalog if Sheets is temporarily unavailable on boot
+      });
   }
 
   app.listen(PORT, '0.0.0.0', () => {

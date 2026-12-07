@@ -47,6 +47,48 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+async function compressPhotoToDataUrl(file: File): Promise<string> {
+  const rawDataUrl = await readFileAsDataUrl(file);
+  // Already tiny enough to upload fast and back up inside Google Sheets
+  if (file.size <= 32_000) {
+    return rawDataUrl;
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 840;
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        let compressed = canvas.toDataURL('image/jpeg', 0.72);
+        // Keep base64 payload comfortably under 45k chars so Google Sheets cell backup succeeds
+        if (compressed.length > 44_000) {
+          compressed = canvas.toDataURL('image/jpeg', 0.56);
+        }
+        resolve(compressed.startsWith('data:image/') ? compressed : rawDataUrl);
+      } catch {
+        resolve(rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+}
+
 export function OwnerCatalogManager({
   ownerToken,
   catalog,
@@ -58,6 +100,7 @@ export function OwnerCatalogManager({
   const [form, setForm] = useState<CatalogUnitInput>(EMPTY_FORM);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
 
@@ -72,6 +115,7 @@ export function OwnerCatalogManager({
     setEditingUnit(null);
     setForm(EMPTY_FORM);
     setErrors({});
+    setSaveError(null);
     setPhotoError(null);
     setEditorOpen(true);
   };
@@ -91,12 +135,14 @@ export function OwnerCatalogManager({
       imageUrl: unit.imageUrl,
     });
     setErrors({});
+    setSaveError(null);
     setPhotoError(null);
     setEditorOpen(true);
   };
 
   const updateField = <K extends keyof CatalogUnitInput>(field: K, value: CatalogUnitInput[K]) => {
     setForm((prev) => ({ ...prev, [field]: value }));
+    if (saveError) setSaveError(null);
     setErrors((prev) => {
       if (!prev[field]) return prev;
       const next = { ...prev };
@@ -112,7 +158,7 @@ export function OwnerCatalogManager({
     if (file.size > MAX_UPLOAD_BYTES) {
       throw new Error('Photo must be smaller than 5 MB.');
     }
-    const dataUrl = await readFileAsDataUrl(file);
+    const dataUrl = await compressPhotoToDataUrl(file);
     return uploadCatalogPhoto(ownerToken, dataUrl);
   };
 
@@ -199,6 +245,7 @@ export function OwnerCatalogManager({
 
   const handleSaveSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    setSaveError(null);
     const validationErrors = validateCatalogInput(form);
     setErrors(validationErrors);
     if (Object.keys(validationErrors).length > 0) {
@@ -216,7 +263,9 @@ export function OwnerCatalogManager({
       }
       setEditorOpen(false);
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Unable to save generator.');
+      const message = err instanceof Error ? err.message : 'Unable to save generator.';
+      setSaveError(message);
+      onError(message);
     } finally {
       setIsSaving(false);
     }
@@ -672,6 +721,15 @@ export function OwnerCatalogManager({
                   </div>
                 </div>
               </div>
+
+              {saveError && (
+                <div
+                  role="alert"
+                  className="border-t border-red-200 bg-red-50 px-6 py-3 text-xs font-medium text-red-800"
+                >
+                  {saveError}
+                </div>
+              )}
 
               <div className="flex items-center justify-end gap-3 border-t border-slate-200 bg-slate-50 px-6 py-4">
                 <button

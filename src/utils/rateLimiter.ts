@@ -1,4 +1,4 @@
-export type RateLimitBucket = 'sheetsRead' | 'sheetsWrite' | 'bookingSubmit' | 'ownerAuth';
+export type RateLimitBucket = 'sheetsRead' | 'sheetsWrite' | 'bookingSubmit' | 'ownerAuth' | 'catalogWrite';
 
 export type RateLimitProfile = 'conservative' | 'standard' | 'high';
 
@@ -33,18 +33,21 @@ export const RATE_LIMIT_PROFILES: Record<RateLimitProfile, Record<RateLimitBucke
     sheetsWrite: { label: 'Sheet Writes & Updates', maxRequests: 6, windowMs: 60 * 1000, minIntervalMs: 2500 },
     bookingSubmit: { label: 'Customer Bookings', maxRequests: 3, windowMs: 60 * 1000, minIntervalMs: 3000 },
     ownerAuth: { label: 'Owner Sign-In', maxRequests: 10, windowMs: 60 * 1000, minIntervalMs: 500 },
+    catalogWrite: { label: 'Catalog Updates', maxRequests: 30, windowMs: 60 * 1000, minIntervalMs: 0 },
   },
   standard: {
     sheetsRead: { label: 'Catalog Pulls (Sheets)', maxRequests: 20, windowMs: 60 * 1000, minIntervalMs: 1000 },
     sheetsWrite: { label: 'Sheet Writes & Updates', maxRequests: 12, windowMs: 60 * 1000, minIntervalMs: 1500 },
     bookingSubmit: { label: 'Customer Bookings', maxRequests: 5, windowMs: 60 * 1000, minIntervalMs: 2000 },
     ownerAuth: { label: 'Owner Sign-In', maxRequests: 15, windowMs: 60 * 1000, minIntervalMs: 350 },
+    catalogWrite: { label: 'Catalog Updates', maxRequests: 60, windowMs: 60 * 1000, minIntervalMs: 0 },
   },
   high: {
     sheetsRead: { label: 'Catalog Pulls (Sheets)', maxRequests: 40, windowMs: 60 * 1000, minIntervalMs: 500 },
     sheetsWrite: { label: 'Sheet Writes & Updates', maxRequests: 24, windowMs: 60 * 1000, minIntervalMs: 750 },
     bookingSubmit: { label: 'Customer Bookings', maxRequests: 10, windowMs: 60 * 1000, minIntervalMs: 1000 },
     ownerAuth: { label: 'Owner Sign-In', maxRequests: 25, windowMs: 60 * 1000, minIntervalMs: 250 },
+    catalogWrite: { label: 'Catalog Updates', maxRequests: 100, windowMs: 60 * 1000, minIntervalMs: 0 },
   },
 };
 
@@ -76,18 +79,21 @@ export class SlidingWindowRateLimiter {
       sheetsWrite: [],
       bookingSubmit: [],
       ownerAuth: [],
+      catalogWrite: [],
     };
     this.cooldownUntil = {
       sheetsRead: 0,
       sheetsWrite: 0,
       bookingSubmit: 0,
       ownerAuth: 0,
+      catalogWrite: 0,
     };
     this.backoffLevel = {
       sheetsRead: 0,
       sheetsWrite: 0,
       bookingSubmit: 0,
       ownerAuth: 0,
+      catalogWrite: 0,
     };
     this.listeners = new Set();
   }
@@ -212,7 +218,7 @@ export class SlidingWindowRateLimiter {
   reset(bucket?: RateLimitBucket): void {
     const buckets: RateLimitBucket[] = bucket
       ? [bucket]
-      : ['sheetsRead', 'sheetsWrite', 'bookingSubmit', 'ownerAuth'];
+      : ['sheetsRead', 'sheetsWrite', 'bookingSubmit', 'ownerAuth', 'catalogWrite'];
     for (const key of buckets) {
       this.timestamps[key] = [];
       this.cooldownUntil[key] = 0;
@@ -222,7 +228,7 @@ export class SlidingWindowRateLimiter {
   }
 
   getSnapshot(now = Date.now()): BucketStatus[] {
-    const buckets: RateLimitBucket[] = ['sheetsRead', 'sheetsWrite', 'bookingSubmit', 'ownerAuth'];
+    const buckets: RateLimitBucket[] = ['sheetsRead', 'sheetsWrite', 'bookingSubmit', 'ownerAuth', 'catalogWrite'];
     return buckets.map((bucket) => {
       const rule = this.rules[bucket];
       const active = this.prune(bucket, now);

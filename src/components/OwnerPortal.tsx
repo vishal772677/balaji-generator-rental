@@ -260,11 +260,12 @@ export function OwnerPortal({
               sheetConnected: res.sheetConnected,
               sheetName: res.sheetName,
               sheetUrlPreview: res.sheetUrlPreview,
+              catalog: Array.isArray(res.catalog) ? res.catalog : prev.catalog,
             }
           : prev
       );
       setBanner({
-        text: `Connected to "${res.sheetName}". Every new booking query from the client site will save automatically.`,
+        text: `Connected to "${res.sheetName}". Booking queries and catalog edits will sync automatically.`,
         tone: 'info',
       });
     } catch (err) {
@@ -959,8 +960,9 @@ export function OwnerPortal({
                 Google Sheets Connection
               </h1>
               <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-slate-600">
-                Connect your Google Sheet here once. Every booking query submitted by any customer on the client site
-                will automatically append to your <span className="font-mono text-xs">Queries</span> tab.
+                Connect your Google Sheet here once. Booking queries save to your{' '}
+                <span className="font-mono text-xs">Queries</span> tab, and catalog edits automatically back up to a{' '}
+                <span className="font-mono text-xs">Catalog</span> tab so changes survive server restarts.
               </p>
             </div>
 
